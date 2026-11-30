@@ -21,6 +21,16 @@ body{
 button{font:inherit;border:none;background:none;cursor:pointer;}
 input,select,textarea{font:inherit;color:inherit;}
 .container{max-width:760px;margin:0 auto;padding:0 16px;}
+@media(min-width:1000px){
+  .container.wide{max-width:1240px;}
+  .today-grid{display:grid;grid-template-columns:minmax(400px,460px) minmax(0,1fr);gap:20px;align-items:start;}
+  .today-left{position:sticky;top:12px;max-height:calc(100vh - 96px);overflow-y:auto;border-radius:12px;}
+  .today-left .card.mb4{margin-bottom:0;}
+}
+.drag-hint{display:none;}
+@media(min-width:1000px){ .drag-hint{display:block;} }
+.task-card[draggable=true]{cursor:grab;}
+.task-card[draggable=true]:active{cursor:grabbing;}
 .app-header{background:var(--ink);color:#fff;}
 .header-inner{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;}
 .card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;box-shadow:0 1px 2px rgba(20,28,48,.05);}
@@ -704,7 +714,7 @@ function App() {
     <AppCtx.Provider value={{ fresh: fresh, tasks: data.tasks }}>
     <div style={{ minHeight: "100vh" }}>
       <header className="app-header">
-        <div className="container header-inner">
+        <div className={"container header-inner" + (tab === "today" ? " wide" : "")}>
           <div>
             <div className="bold" style={{ fontSize: "15px", letterSpacing: ".04em" }}>凪タスク帳</div>
             <div className="small" style={{ opacity: .7 }}>
@@ -723,7 +733,7 @@ function App() {
         </div>
       </header>
 
-      <main className="container" style={{ paddingTop: "16px", paddingBottom: "92px" }}>
+      <main className={"container" + (tab === "today" ? " wide" : "")} style={{ paddingTop: "16px", paddingBottom: "92px" }}>
         {!store.ok && (
           <div className="banner mb3">
             ⚠️ この環境では自動保存できません(プレビュー画面など)。ファイルをダウンロードしてブラウザで開くと、この端末に自動保存されます。
@@ -754,7 +764,7 @@ function App() {
           onSave={saveTask} onDelete={deleteTask} onClose={function () { setEditTask(null); }} />
       )}
       {scheduleTask && (
-        <ScheduleModal task={scheduleTask} onPlanned={setPlanned} showToast={showToast} cloudCfg={cloudCfg} onClose={function () { setScheduleTask(null); }} />
+        <ScheduleModal task={scheduleTask} allTasks={data.tasks} onPlanned={setPlanned} showToast={showToast} cloudCfg={cloudCfg} onClose={function () { setScheduleTask(null); }} />
       )}
       {showData && (
         <DataModal data={data} update={update} showToast={showToast} onClose={function () { setShowData(false); }}
@@ -898,6 +908,33 @@ function DataModal({ data, update, showToast, onClose, cloudCfg, sync, onConnect
   );
 }
 
+// ===== PCでのドラッグ&ドロップ / 予定キャッシュ =====
+const isWideScreen = () => { try { return window.matchMedia("(min-width:1000px)").matches; } catch (e) { return false; } };
+function useWide() {
+  const [w, setW] = useState(isWideScreen());
+  useEffect(function () {
+    const on = function () { setW(isWideScreen()); };
+    window.addEventListener("resize", on);
+    return function () { window.removeEventListener("resize", on); };
+  }, []);
+  return w;
+}
+let DRAG_ID = "";
+const dragProps = (t) => (t && t.status !== "done" && isWideScreen() ? {
+  draggable: true,
+  onDragStart: function (e) { DRAG_ID = t.id; try { e.dataTransfer.setData("text/plain", t.id); e.dataTransfer.effectAllowed = "move"; } catch (x) { } },
+  onDragEnd: function () { setTimeout(function () { DRAG_ID = ""; }, 0); },
+} : {});
+const CAL_CACHE = {}; // 日付 → その日のカレンダー予定(いつやる?画面でも使う)
+function fetchCal(cfg, date) {
+  return fetch(cfg.url + "?token=" + encodeURIComponent(cfg.token) + "&action=calendar&date=" + date)
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res && Array.isArray(res.events) && (date === todayStr() || res.date === date)) { CAL_CACHE[date] = res.events; return res.events; }
+      return null;
+    });
+}
+
 // ============ 今日のタイムライン(空き時間の見える化) ============
 const DAY_KEY = "nagi-tasks:day";
 const DAY_DEFAULT = { start: 9, end: 19, ignore: ["起床", "寝る"] };
@@ -959,8 +996,10 @@ function calcDay(events, planned, set, nowMin) {
   return { items: items, free: free, outside: outside, allDay: allDay, meetingMin: meetingMin, freeMin: freeMin };
 }
 
-function DayTimeline({ events, planned, viewDate, onChangeDate, daySet, onDaySet, onEditTask, onPickSlot, connected, loading, error }) {
+function DayTimeline({ events, planned, viewDate, onChangeDate, daySet, onDaySet, onEditTask, onPickSlot, onDropTask, connected, loading, error }) {
   const [showSet, setShowSet] = useState(false);
+  const [dropAt, setDropAt] = useState(null);
+  const wide = useWide();
   const isToday = viewDate === todayStr();
   const nowMin = isToday ? nowMinutes() : (viewDate < todayStr() ? 24 * 60 : 0);
   const vd = new Date(viewDate + "T00:00:00");
@@ -1057,7 +1096,30 @@ function DayTimeline({ events, planned, viewDate, onChangeDate, daySet, onDaySet
             </div>
           );
         })}
-        <div style={{ position: "absolute", left: "44px", right: 0, top: 0, bottom: 0 }}>
+        <div data-dropzone="1" style={{ position: "absolute", left: "44px", right: 0, top: 0, bottom: 0, outline: dropAt !== null ? "2px dashed #8CC9B1" : "none", outlineOffset: "3px", borderRadius: "6px" }}
+          onDragOver={function (e) {
+            if (!DRAG_ID) return;
+            e.preventDefault();
+            const r = e.currentTarget.getBoundingClientRect();
+            let m = ws + Math.round((e.clientY - r.top) / PX / 15) * 15;
+            m = Math.max(ws, Math.min(we - 15, m));
+            if (m !== dropAt) setDropAt(m);
+          }}
+          onDragLeave={function (e) { if (!e.currentTarget.contains(e.relatedTarget)) setDropAt(null); }}
+          onDrop={function (e) {
+            e.preventDefault();
+            const id = DRAG_ID || (e.dataTransfer && e.dataTransfer.getData("text/plain"));
+            const m = dropAt;
+            setDropAt(null); DRAG_ID = "";
+            if (!id || m === null || !onDropTask) return;
+            const slot = d.free.find(function (f) { return f.s <= m && m < f.e; });
+            onDropTask(id, m, slot ? slot.e - m : 60);
+          }}>
+          {dropAt !== null && (
+            <div style={{ position: "absolute", top: top(dropAt) + "px", left: 0, right: 0, height: 60 * PX + "px", background: "rgba(216,64,43,.10)", border: "2px solid var(--accent)", borderRadius: "6px", zIndex: 5, pointerEvents: "none", fontSize: "11px", fontWeight: 700, color: "var(--accent)", padding: "2px 8px" }}>
+              ここに入れる {toHM(dropAt)}〜
+            </div>
+          )}
           {d.items.filter(function (it) { return it.ignored; }).map(function (it, i) {
             return (
               <React.Fragment key={"g" + i}>
@@ -1114,6 +1176,7 @@ function DayTimeline({ events, planned, viewDate, onChangeDate, daySet, onDaySet
 
       {d.outside.length > 0 && <div className="small muted mt2">勤務時間外: {d.outside.join(" / ")}</div>}
       <div className="small muted mt1">緑の点線 = 空き時間(タップでタスクを入れられます)。個人の予定はタップで「空き扱い」にできます</div>
+      {wide && <div className="small bold mt1" style={{ color: "#2E6B50" }}>✋ 右のタスクをこのタイムラインにドラッグすると、その時間に入れられます</div>}
     </div>
   );
 }
@@ -1175,6 +1238,7 @@ function TodayTab({ data, toggleDone, onEdit, onSchedule, cloudCfg, showToast, o
           if (date !== today && res.date !== date) {
             setEvError("明日以降の予定を読むには、GASコードを最新版に貼り替えて「新バージョン」でデプロイしてください(今は今日の予定しか取れません)");
           } else {
+            CAL_CACHE[date] = res.events;
             setEvByDate(function (m) { const n = Object.assign({}, m); n[date] = res.events; return n; });
           }
         } else setEvError("カレンダーを取得できませんでした。GASコードを最新版に貼り替えて「デプロイを管理→新バージョン」で更新し、権限を再承認してください。");
@@ -1296,8 +1360,15 @@ function TodayTab({ data, toggleDone, onEdit, onSchedule, cloudCfg, showToast, o
         </div>
       </div>
 
+      <div className="today-grid">
+      <div className="today-left">
       <DayTimeline events={viewEvents} planned={plannedView} viewDate={viewDate} onChangeDate={changeDate} daySet={daySet} onDaySet={setDaySet}
-        onEditTask={onEdit} onPickSlot={setSlot} connected={connected} loading={evLoading} error={evError} />
+        onEditTask={onEdit} onPickSlot={setSlot} connected={connected} loading={evLoading} error={evError}
+        onDropTask={function (id, m, room) {
+          const t = data.tasks.find(function (x) { return x.id === id; });
+          if (t) onSchedule(t, { date: viewDate, start: toHM(m), dur: Math.min(room, 60) });
+        }} />
+      </div>
       {slot && (
         <SlotPickModal slot={slot} candidates={slotCandidates} allTags={data.tags}
           onClose={function () { setSlot(null); }}
@@ -1308,6 +1379,7 @@ function TodayTab({ data, toggleDone, onEdit, onSchedule, cloudCfg, showToast, o
           }} />
       )}
 
+      <div className="today-right">
       {freshTasks.length > 0 && <FreshSummary tasks={freshTasks} fresh={fresh} onEdit={onEdit} onClear={onClearFresh} />}
 
       {waitingList.length > 0 && (
@@ -1426,6 +1498,8 @@ function TodayTab({ data, toggleDone, onEdit, onSchedule, cloudCfg, showToast, o
           )}
         </div>
       )}
+      </div>
+      </div>
     </div>
   );
 }
@@ -1581,7 +1655,7 @@ function BigMini({ b, toggleDone, onEdit, onGoBig }) {
             <span className="small muted">{info.doneCount}/{info.total}</span>
           </div>
           {info.next ? (
-            <div className="row mt2" style={{ background: "var(--bg)", borderRadius: "8px", padding: "6px 8px" }}>
+            <div className="row mt2" {...dragProps(info.next)} style={{ background: "var(--bg)", borderRadius: "8px", padding: "6px 8px", cursor: isWideScreen() ? "grab" : "default" }}>
               <button className="check-circle" style={{ flexShrink: 0 }} title="このステップを完了" onClick={function () { toggleDone(info.next.id); }}></button>
               <div className="flex1 xs" style={{ cursor: "pointer", wordBreak: "break-word" }} onClick={function () { onEdit(info.next); }}>{info.next.waiting ? "⏳ 待ち: " : "👉 次: "}{info.next.title}{info.next.waiting && info.next.waitFor ? "(" + info.next.waitFor + ")" : ""}</div>
               {info.next.due
@@ -1951,7 +2025,8 @@ function TaskCard({ t, allTags, toggleDone, onEdit, onSchedule }) {
   const steps = !t.parentId ? ctx.tasks.filter(function (x) { return x.parentId === t.id; }) : [];
   const stepsDone = steps.filter(function (x) { return x.status === "done"; }).length;
   return (
-    <div className="task-card" style={{ opacity: done ? .55 : 1, boxShadow: fr ? "0 0 0 2px #3B5BA5" : undefined, background: isWaiting(t) ? "#FBF8FD" : "#fff" }}>
+    <div className="task-card" {...dragProps(t)} title={!done && isWideScreen() ? "タイムラインにドラッグして時間を決められます" : undefined}
+      style={{ opacity: done ? .55 : 1, boxShadow: fr ? "0 0 0 2px #3B5BA5" : undefined, background: isWaiting(t) ? "#FBF8FD" : "#fff" }}>
       <div className="imp-bar" style={{ background: IMP_COLOR[t.importance] || "var(--gray)" }} />
       <button className="check-btn" onClick={function () { toggleDone(t.id); }} aria-label="完了切り替え">
         <span className={"check-circle" + (done ? " done" : "")}>{done ? "✓" : ""}</span>
@@ -2217,7 +2292,7 @@ function TaskModal({ task, members, allTags, allTasks, impGuide, onSaveGuide, on
 }
 
 // ============ いつやる?モーダル ============
-function ScheduleModal({ task, onPlanned, showToast, cloudCfg, onClose }) {
+function ScheduleModal({ task, allTasks, onPlanned, showToast, cloudCfg, onClose }) {
   const [date, setDate] = useState((task._init && task._init.date) || (task.planned && task.planned.date) || todayStr());
   const init = task._init || null;
   const [start, setStart] = useState((init && init.start) || (task.planned && task.planned.start) || "10:00");
@@ -2228,6 +2303,28 @@ function ScheduleModal({ task, onPlanned, showToast, cloudCfg, onClose }) {
   });
   const [busy, setBusy] = useState(false);
   const connected = cloudCfg && cloudCfg.url;
+  const [dayEv, setDayEv] = useState(CAL_CACHE[date] || null);
+  const [evState, setEvState] = useState(CAL_CACHE[date] ? "ok" : "idle");
+  useEffect(function () {
+    if (CAL_CACHE[date]) { setDayEv(CAL_CACHE[date]); setEvState("ok"); return; }
+    setDayEv(null);
+    if (!connected || !date) { setEvState("none"); return; }
+    setEvState("loading");
+    let alive = true;
+    fetchCal(cloudCfg, date).then(function (ev) {
+      if (!alive) return;
+      if (ev) { setDayEv(ev); setEvState("ok"); } else setEvState("none");
+    }).catch(function () { if (alive) setEvState("none"); });
+    return function () { alive = false; };
+  }, [date]);
+  const others = (allTasks || []).filter(function (x) { return x.id !== task.id && x.status !== "done" && x.planned && x.planned.date === date; });
+  const dayInfo = calcDay(dayEv || [], others, loadDaySet(), date === todayStr() ? nowMinutes() : (date < todayStr() ? 24 * 60 : 0));
+  const pickSlot = function (f) {
+    setStart(toHM(f.s));
+    const opts = [15, 30, 60, 90, 120].filter(function (x) { return x <= f.e - f.s; });
+    setDur(opts.length ? opts[opts.length - 1] : 15);
+  };
+  const startMin = toMin(start);
 
   const endTime = function () {
     const p = start.split(":").map(Number);
@@ -2284,6 +2381,31 @@ function ScheduleModal({ task, onPlanned, showToast, cloudCfg, onClose }) {
             <label className="label">開始時刻</label>
             <input className="input" type="time" value={start} onChange={function (e) { setStart(e.target.value); }} />
           </div>
+        </div>
+
+        <div className="mb3" style={{ background: "#F3FAF7", border: "1px solid #CFE8DD", borderRadius: "10px", padding: "8px 10px" }}>
+          <div className="small bold mb1" style={{ color: "#2E6B50" }}>{fmtDate(date)} の空き時間{evState === "ok" ? "(タップで開始時刻に入れる)" : ""}</div>
+          {evState === "loading" && <div className="small muted">予定を確認中…</div>}
+          {evState === "none" && <div className="small muted">カレンダーの予定を読めないので、実行予定タスクだけで計算しています</div>}
+          {evState !== "loading" && dayInfo.free.length === 0 && <div className="small muted">勤務時間内に30分以上の空きはありません</div>}
+          {evState !== "loading" && (
+            <div className="wrap">
+              {dayInfo.free.map(function (f, i) {
+                const on = startMin !== null && f.s <= startMin && startMin < f.e;
+                return (
+                  <button key={i} className="chip bold" onClick={function () { pickSlot(f); }}
+                    style={on ? { background: "#2E8B6F", color: "#fff", padding: "5px 10px" } : { background: "#fff", color: "#2E6B50", border: "1px dashed #8CC9B1", padding: "5px 10px" }}>
+                    {toHM(f.s)}〜{toHM(f.e)}({fmtDur(f.e - f.s)})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {evState === "ok" && dayInfo.items.filter(function (it) { return !it.ignored; }).length > 0 && (
+            <div className="small muted mt1" style={{ lineHeight: 1.6 }}>
+              予定: {dayInfo.items.filter(function (it) { return !it.ignored; }).map(function (it) { return it.rs + " " + it.title; }).join(" / ")}
+            </div>
+          )}
         </div>
 
         <label className="label">所要時間</label>
